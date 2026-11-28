@@ -354,13 +354,7 @@ const Personnel = {
 /* Keep Staff compatibility with existing callers */
 const Staff = {
     all() { return Personnel.all().filter(p => p.status !== "On Leave").map(p => Personnel.labelOf(p)); },
-    add(n) {
-        const v = (n || "").trim();
-        if (!v) return;
-        if (!Personnel.all().some(p => p.name.toLowerCase() === v.toLowerCase() || Personnel.labelOf(p).toLowerCase() === v.toLowerCase())) {
-            Personnel.add({ name: v, role: "Maintenance Staff", status: "Present" });
-        }
-    },
+    add() { },
     remove(n) {
         const target = Personnel.all().find(p => p.name === n || Personnel.labelOf(p) === n);
         if (target) Personnel.remove(target.id);
@@ -370,6 +364,13 @@ const Staff = {
 function populateAssigneeSelect() {
     const sel = $("rAssignee");
     if (!sel) return;
+    const isFamo = currentPortalSource() === "famo";
+    const wrap = sel.closest(".col-sm-6, .col-md-6, .mb-3");
+    if (wrap) wrap.classList.toggle("d-none", !isFamo);
+    if (!isFamo) {
+        sel.value = "";
+        return;
+    }
     const labels = Personnel.all().filter(p => p.status === "Present").map(p => Personnel.labelOf(p));
     sel.innerHTML = `<option value="">Unassigned</option>` + labels.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
 }
@@ -379,6 +380,20 @@ function initReportForm(afterSave) {
     const form = document.getElementById("ticketForm");
     const rm = document.getElementById("reportModal");
     if (!form || !rm) return;
+    let openDoneAfterHide = false;
+
+    rm.addEventListener("hidden.bs.modal", () => {
+        const shouldOpenDone = openDoneAfterHide;
+        openDoneAfterHide = false;
+        form.reset();
+        form.classList.remove("was-validated");
+        syncId();
+        Photos.clear();
+        if (shouldOpenDone && $("doneModal")) {
+            bootstrap.Modal.getOrCreateInstance("#doneModal").show();
+        }
+    });
+
     form.addEventListener("submit", async e => {
         e.preventDefault();
         if (!form.checkValidity()) { form.classList.add("was-validated"); return; }
@@ -420,11 +435,12 @@ function initReportForm(afterSave) {
         if ($("lastStatus")) $("lastStatus").innerHTML = badge(t.status);
         if ($("copyId")) $("copyId").textContent = "Copy";
         afterSave();
-        rm.addEventListener("hidden.bs.modal", () => bootstrap.Modal.getOrCreateInstance("#doneModal").show(), { once: true });
+        openDoneAfterHide = true;
         bootstrap.Modal.getOrCreateInstance(rm).hide();
     });
     const syncId = bindRole("role", "idWrap", "idNo");
     rm.addEventListener("show.bs.modal", () => {
+        openDoneAfterHide = false;
         populateAssigneeSelect();
         const lock = el => { el.setAttribute("aria-readonly", "true"); el.tabIndex = -1; el.classList.add("locked"); if (el.tagName !== "SELECT") el.readOnly = true; };
         if ($("role")) {
@@ -440,7 +456,6 @@ function initReportForm(afterSave) {
         }
     });
     Photos.init();
-    rm.addEventListener("hidden.bs.modal", () => { form.reset(); form.classList.remove("was-validated"); syncId(); Photos.clear(); });
     if ($("copyId")) {
         $("copyId").addEventListener("click", async e => {
             const id = $("lastId") ? $("lastId").textContent : "";
@@ -486,15 +501,19 @@ function initStudent() {
             (!q || (t.id + t.title + t.building + t.location).toLowerCase().includes(q))
         );
 
-        body.innerHTML = list.length ? list.map(t => `
+        body.innerHTML = list.length ? list.map(t => {
+            const canCancel = t.status !== "Fixed" && t.status !== "Cancelled";
+            return `
       <tr>
         <td>${tlBtn("t", t.id)}</td>
         <td><div class="fw-semibold">${esc(t.title)}</div><div class="small text-secondary">${esc(t.building)} &ndash; ${esc(t.location)}</div>${photoStrip(t)}</td>
         <td class="urg-${t.urgency}">${t.urgency}</td>
         <td>${badge(t.status)}${t.assignee ? `<div class="small text-secondary mt-1">Assigned to ${esc(t.assignee)}</div>` : ""}</td>
         <td class="small text-secondary">${fmt(t.createdAt)}</td>
-      </tr>`).join("")
-            : `<tr><td colspan="5" class="empty">${u ? "No active damage reports match your filters." : "Log in to view your submitted damage reports."}</td></tr>`;
+        <td class="text-end text-nowrap">${canCancel ? `<button type="button" class="btn btn-sm btn-outline-danger" data-act="cancel-report" data-id="${t.id}">Cancel report</button>` : ""}</td>
+      </tr>`;
+        }).join("")
+            : `<tr><td colspan="6" class="empty">${u ? "No active damage reports match your filters." : "Log in to view your submitted damage reports."}</td></tr>`;
 
         if (histBody) {
             const hq = (histSearch ? histSearch.value : "").trim().toLowerCase();
@@ -510,6 +529,43 @@ function initStudent() {
       </tr>`).join("")
                 : `<tr><td colspan="5" class="empty">${u ? "No fixed damage reports in history yet." : "Log in to view your fixed damage report history."}</td></tr>`;
         }
+    }
+
+    if (!body.dataset.cancelBound) {
+        body.dataset.cancelBound = "1";
+        body.addEventListener("click", e => {
+            const btn = e.target.closest("button[data-act='cancel-report']");
+            if (!btn) return;
+            const u = currentUser();
+            const id = btn.dataset.id;
+            const t = Store.all().find(x => x.id === id && !x.archived && isClientTicket(x) && u && (
+                (x.idNo && x.idNo === u.idNo) || (!x.idNo && x.reporter === u.name)
+            ));
+            if (!t || t.status === "Fixed") return;
+
+            const doCancel = () => {
+                (t.photos || []).forEach(p => {
+                    revokePhotoUrl(p);
+                    PhotoDB.remove(p).catch(() => { });
+                });
+                Store.remove(id, `Cancelled by ${u.name}`);
+                toast(`${id} cancelled`);
+                render();
+                window.dispatchEvent(new Event("storage"));
+            };
+
+            if (typeof openConfirmDelete === "function" && $("confirmDelModal")) {
+                openConfirmDelete({
+                    title: `Cancel report ${id}?`,
+                    item: `${id} - ${t.title}`,
+                    desc: "This removes your open damage report and records the cancellation in the activity log.",
+                    btnText: "Cancel report",
+                    onConfirm: doCancel
+                });
+            } else {
+                doCancel();
+            }
+        });
     }
 
     initReportForm(render);
@@ -571,10 +627,11 @@ function initBorrowClient() {
             const liveItem = officeItemOf(l.assetId);
             const displayName = liveItem ? (liveItem.name || l.itemName) : l.itemName;
             const displayCode = liveItem ? (liveItem.tag || liveItem.id) : l.assetId;
+            const shownQty = Number.isFinite(Number(l.qty)) ? Number(l.qty) : 0;
             return `
           <tr>
             <td>${tlBtn("l", l.id)}</td>
-            <td><div class="fw-semibold">${esc(displayName)}</div><div class="small text-secondary">${Number(l.qty) || 1} ${esc(l.unit || "pcs")} &bull; ${esc(displayCode)}</div></td>
+            <td><div class="fw-semibold">${esc(displayName)}</div><div class="small text-secondary">${shownQty} ${esc(l.unit || "pcs")} &bull; ${esc(displayCode)}</div></td>
             <td>${badge(l.status)}</td>
             <td class="small">${fmt(l.createdAt)}</td>
             <td class="small">${l.returnedAt ? fmt(l.returnedAt) : "-"}</td>
@@ -587,13 +644,14 @@ function initBorrowClient() {
     const syncBorrowModalStock = () => {
         if (!bSelect || !bQty) return;
         const chosen = officeItemOf(bSelect.value);
-        const maxQty = chosen ? Math.max(1, Number(chosen.qty) || 1) : 1;
+        const availNow = chosen && !chosen.archived ? Math.max(0, Number(chosen.qty) || 0) : 0;
+        const maxQty = Math.max(1, availNow);
         bQty.max = String(maxQty);
         if ((parseInt(bQty.value, 10) || 1) > maxQty) bQty.value = String(maxQty);
         if ((parseInt(bQty.value, 10) || 0) < 1) bQty.value = "1";
         if (bHint) {
             bHint.textContent = chosen
-                ? `${Number(chosen.qty) || 0} ${chosen.unit || "pcs"} available (${chosen.location || "Admin Office"})`
+                ? `${availNow} ${chosen.unit || "pcs"} available (${chosen.location || "Admin Office"})`
                 : "No items available to borrow.";
         }
     };
@@ -626,7 +684,7 @@ function initBorrowClient() {
             if (!u) { toast("Please log in first."); return; }
             const assetId = bSelect ? bSelect.value : "";
             const asset = officeItemOf(assetId);
-            const avail = asset && !asset.archived ? (Number(asset.qty) || 0) : 0;
+            const avail = asset && !asset.archived ? Math.max(0, Number(asset.qty) || 0) : 0;
             const qty = parseInt(bQty ? bQty.value : "0", 10) || 0;
 
             if (bQty) bQty.setCustomValidity(qty < 1 || qty > avail ? "range" : "");
@@ -664,13 +722,22 @@ function initBorrowClient() {
         if (!loan || loan.status !== "Borrowed") return;
         const u = currentUser();
         const whoTxt = u ? `${u.name} (${u.idNo})` : (loan.borrowerName || "Borrower");
-        const qty = Number(loan.qty) || 1;
-        const note = `Returned ${qty} ${loan.unit || "pcs"} by ${whoTxt}`;
+        const parsedQty = Number(loan.qty);
+        const qty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
+        const unitTxt = loan.unit || "pcs";
         const asset = officeItemOf(loan.assetId);
-        if (asset) {
-            patchOfficeAssetQty(asset.id, (Number(asset.qty) || 0) + qty, note);
+
+        if (asset && asset.archived) {
+            const archNote = `Returned ${qty} ${unitTxt} by ${whoTxt} (asset is archived; stock not restocked)`;
+            Loans.patch(loanId, { status: "Returned", returnedAt: Date.now() }, archNote);
+        } else {
+            const note = `Returned ${qty} ${unitTxt} by ${whoTxt}`;
+            if (asset && qty > 0) {
+                patchOfficeAssetQty(asset.id, Math.max(0, Number(asset.qty) || 0) + qty, note);
+            }
+            Loans.patch(loanId, { status: "Returned", returnedAt: Date.now() }, note);
         }
-        Loans.patch(loanId, { status: "Returned", returnedAt: Date.now() }, note);
+
         toast(`Returned ${loan.itemName}`);
         renderAll();
         window.dispatchEvent(new Event("loanschange"));
@@ -709,15 +776,18 @@ function applyAdminTabVisibility() {
     const activeDesktop = document.querySelector("#adminTabs .nav-link.active");
     const activeTarget = activeDesktop?.getAttribute("data-bs-target");
     if (!activeTarget || !allowed.includes(activeTarget)) {
-        const firstBtn = document.querySelector(`#adminTabs [data-bs-target="${allowed[0]}"]`);
+        const preferredTarget = page === "admin_office" && allowed.includes("#tabAssets")
+            ? "#tabAssets"
+            : allowed[0];
+        const firstBtn = document.querySelector(`#adminTabs [data-bs-target="${preferredTarget}"]`);
         if (firstBtn) bootstrap.Tab.getOrCreateInstance(firstBtn).show();
 
         document.querySelectorAll("#adminBottomNav [data-main-nav]").forEach(btn => {
-            const isFirst = btn.getAttribute("data-bs-target") === allowed[0];
+            const isFirst = btn.getAttribute("data-bs-target") === preferredTarget;
             btn.classList.toggle("active", isFirst);
             btn.setAttribute("aria-selected", isFirst);
         });
-        updateMobileHead(allowed[0]);
+        updateMobileHead(preferredTarget);
     }
 }
 
@@ -727,9 +797,9 @@ function initAdmin() {
     const body = isOffice
         ? (document.getElementById("aoDmgRows") || document.getElementById("rows"))
         : document.getElementById("rows");
-    const fixedBody = isOffice
-        ? (document.getElementById("officeSubFixedRows") || document.getElementById("officeFixedRows"))
-        : (document.getElementById("fixedHistRows") || document.getElementById("famoFixedRows"));
+    const fixedBodies = isOffice
+        ? [document.getElementById("officeSubFixedRows"), document.getElementById("officeFixedRows")].filter(Boolean)
+        : [document.getElementById("fixedHistRows") || document.getElementById("famoFixedRows")].filter(Boolean);
     const fixedSearch = isOffice
         ? (document.getElementById("aoFixedHistSearch") || document.getElementById("fixedHistSearch"))
         : document.getElementById("fixedHistSearch");
@@ -764,7 +834,16 @@ function initAdmin() {
         if (!targetBody) return;
         const fq = (queryStr || "").trim().toLowerCase();
         const filtered = items.filter(t =>
-            !fq || (t.id + t.title + t.building + t.location + t.category + (t.reporter || "")).toLowerCase().includes(fq)
+            !fq || (
+                (t.id || "") +
+                (t.title || "") +
+                (t.building || "") +
+                (t.location || "") +
+                (t.category || "") +
+                (t.reporter || "") +
+                (t.assignee || "") +
+                (t.description || "")
+            ).toLowerCase().includes(fq)
         );
         targetBody.innerHTML = filtered.length ? filtered.map(t => `
           <tr>
@@ -815,13 +894,15 @@ function initAdmin() {
               </tr>`).join("")
                 : `<tr><td colspan="6" class="empty">No active damage reports match your filters.</td></tr>`;
 
-            renderFixedTable(
-                fixedBody,
-                fixedList,
-                fixedSearch ? fixedSearch.value : q,
-                "No fixed damage reports in your history yet.",
-                true
-            );
+            fixedBodies.forEach(fb => {
+                renderFixedTable(
+                    fb,
+                    fixedList,
+                    fixedSearch ? fixedSearch.value : q,
+                    "No fixed damage reports in your history yet.",
+                    true
+                );
+            });
             return;
         }
 
@@ -866,13 +947,15 @@ function initAdmin() {
           </tr>`).join("")
             : `<tr><td colspan="7" class="empty">No active damage reports match these filters.</td></tr>`;
 
-        renderFixedTable(
-            fixedBody,
-            fixedTickets,
-            fixedSearch ? fixedSearch.value : q,
-            "No fixed damage reports in history yet.",
-            false
-        );
+        fixedBodies.forEach(fb => {
+            renderFixedTable(
+                fb,
+                fixedTickets,
+                fixedSearch ? fixedSearch.value : q,
+                "No fixed damage reports in history yet.",
+                false
+            );
+        });
     }
 
     body.addEventListener("click", e => {
@@ -1106,7 +1189,6 @@ function initAdminExtras() {
             e.preventDefault();
             const id = $("aId").value, name = $("aName").value.trim(), t = Tickets.all().find(x => x.id === id);
             if (!t) return;
-            Staff.add(name);
             Tickets.patch(id, { assignee: name, status: t.status === "Pending" ? "In progress" : t.status }, "Assigned to " + name + (t.status === "Pending" ? " (work started)" : ""));
             modal("#assignModal").hide(); toast(`${id} assigned to ${name}`); refreshTickets(); renderPersonnel();
         });
@@ -1206,8 +1288,12 @@ function initAdminExtras() {
     setInterval(() => { if ($("cleanRows") && today() !== shownDay) renderAll(); }, 60000);
 
     /* room assets (admin_office #tabAssets) + inventory/supplies (#tabInventory) */
-    let assetView = "active", invView = "active", delId = null, delKind = "inv", pendingEdit = null;
-    let editingRoomKey = null, monitoringRoomKey = null;
+    let assetView = "active", invView = "active", delId = null, delKind = "inv", pendingEdit = null, pendingInvEdit = null;
+    let editingRoomKey = null, editingRoomInitialIds = [], monitoringRoomKey = null;
+    window.openRoomAssetEditor = rkey => {
+        editingRoomKey = rkey;
+        modal("#assetModal").show();
+    };
 
     const buildingOf = a => {
         const bld = (a.building || "").trim();
@@ -1225,12 +1311,28 @@ function initAdminExtras() {
     const assetsInRoom = (key, arch = false) =>
         roomStore().all().filter(a => !!a.archived === arch && roomKeyOf(a) === key);
 
-    function openRoomMonitor(key, arch = false) {
+    let monitoringRoomArch = false;
+
+    function refreshRoomMonitorIfOpen() {
+        const el = $("roomMonitorModal");
+        if (!monitoringRoomKey || !el || !el.classList.contains("show")) return;
+        const remaining = assetsInRoom(monitoringRoomKey, monitoringRoomArch);
+        if (!remaining.length) {
+            monitoringRoomKey = null;
+            modal(el).hide();
+            return;
+        }
+        openRoomMonitor(monitoringRoomKey, monitoringRoomArch, { alreadyOpen: true });
+    }
+
+    function openRoomMonitor(key, arch = false, { alreadyOpen = false } = {}) {
         const list = assetsInRoom(key, arch).sort((x, y) => String(x.name || "").localeCompare(String(y.name || "")));
         const tbody = $("roomMonitorRows");
-        if (!list.length || !tbody) return;
+        const el = $("roomMonitorModal");
+        if (!list.length || !tbody || !el) return;
 
         monitoringRoomKey = key;
+        monitoringRoomArch = !!arch;
         const sample = list[0];
         const title = roomLabelOf(sample);
         const totalQty = list.reduce((sum, x) => sum + (Number(x.qty) || 0), 0);
@@ -1242,41 +1344,159 @@ function initAdminExtras() {
         if ($("roomMonitorEditBtn")) {
             $("roomMonitorEditBtn").classList.toggle("d-none", arch);
         }
+        if ($("roomMonitorArchiveBtn")) {
+            $("roomMonitorArchiveBtn").classList.toggle("d-none", arch);
+            $("roomMonitorArchiveBtn").dataset.rkey = key;
+        }
 
-        tbody.innerHTML = list.map(a => `<tr>
-          <td><span class="tid">${esc(a.tag || a.id)}</span></td>
-          <td class="fw-semibold">${esc(a.name)}</td>
-          <td class="small text-secondary">${esc(a.category || "Other")}</td>
-          <td class="fw-semibold">${a.qty ?? 0} <span class="small text-secondary fw-normal">${esc(a.unit || "pcs")}</span></td>
-          <td class="small text-secondary">${fmt(a.updatedAt)}</td>
-        </tr>`).join("");
+        tbody.innerHTML = list.map(a => {
+            const qNum = Number(a.qty) || 0;
+            const unitTxt = a.unit || "pcs";
+            const actionCell = arch
+                ? `<button type="button" class="btn btn-sm btn-success" data-rmact="restore-one" data-id="${a.id}">Restore</button>
+                   <button type="button" class="btn btn-sm btn-outline-danger" data-rmact="purge-one" data-id="${a.id}">Delete</button>`
+                : `${qNum > 1 ? `<button type="button" class="btn btn-sm btn-outline-warning" data-rmact="archive-one-unit" data-id="${a.id}" title="Archive 1 ${esc(unitTxt)}">-1 ${esc(unitTxt)}</button>` : ""}
+                   <button type="button" class="btn btn-sm btn-outline-danger" data-rmact="del-one" data-id="${a.id}">Remove</button>`;
 
-        modal("#roomMonitorModal").show();
+            return `<tr>
+              <td><span class="tid">${esc(a.tag || a.id)}</span></td>
+              <td class="fw-semibold">${esc(a.name)}</td>
+              <td class="small text-secondary">${esc(a.category || "Other")}</td>
+              <td class="fw-semibold">${qNum} <span class="small text-secondary fw-normal">${esc(unitTxt)}</span></td>
+              <td class="small text-secondary">${fmt(arch ? (a.archivedAt || a.updatedAt) : a.updatedAt)}</td>
+              <td class="text-end text-nowrap">${actionCell}</td>
+            </tr>`;
+        }).join("");
+
+        if (!alreadyOpen && !el.classList.contains("show")) {
+            modal(el).show();
+        }
+    }
+
+    if ($("roomMonitorArchiveBtn")) {
+        $("roomMonitorArchiveBtn").addEventListener("click", () => {
+            const rkey = $("roomMonitorArchiveBtn").dataset.rkey || monitoringRoomKey;
+            if (!rkey) return;
+            const items = assetsInRoom(rkey, false);
+            if (!items.length) return;
+            const roomTitle = roomLabelOf(items[0]);
+            openConfirmDelete({
+                title: `Archive ${roomTitle} assets?`,
+                item: `${roomTitle} (${items.length} ${items.length === 1 ? "asset" : "assets"})`,
+                desc: "All assets in this room will be moved to the archive and can be restored anytime.",
+                btnText: "Move to archive",
+                onConfirm: () => {
+                    items.forEach(a => roomStore().patch(a.id, { archived: true, archivedAt: Date.now() }, "Moved to archive"));
+                    toast(`${roomTitle} moved to archive`);
+                    renderAll();
+                    refreshRoomMonitorIfOpen();
+                }
+            });
+        });
     }
 
     if ($("roomMonitorEditBtn")) {
         $("roomMonitorEditBtn").addEventListener("click", () => {
-            if (!monitoringRoomKey) return;
-            const key = monitoringRoomKey;
-            const el = $("roomMonitorModal");
-            const goEdit = () => { editingRoomKey = key; modal("#assetModal").show(); };
-            if (el && el.classList.contains("show")) {
-                el.addEventListener("hidden.bs.modal", goEdit, { once: true });
-                modal(el).hide();
+            const rkey = monitoringRoomKey;
+            if (!rkey) return;
+            const monEl = $("roomMonitorModal");
+            const openEditor = () => {
+                editingRoomKey = rkey;
+                modal("#assetModal").show();
+            };
+            if (monEl && monEl.classList.contains("show")) {
+                monEl.addEventListener("hidden.bs.modal", openEditor, { once: true });
+                modal(monEl).hide();
             } else {
-                goEdit();
+                openEditor();
             }
         });
+    }
+
+    if ($("roomMonitorRows")) {
+        $("roomMonitorRows").addEventListener("click", e => {
+            const b = e.target.closest("button[data-rmact]"); if (!b) return;
+            const { rmact, id } = b.dataset;
+            const a = roomItemOf(id); if (!a) return;
+            const unitTxt = a.unit || "pcs";
+            const locTxt = roomLabelOf(a);
+
+            if (rmact === "archive-one-unit") {
+                const curQty = Number(a.qty) || 0;
+                if (curQty <= 1) return;
+                roomStore().patch(id, { qty: curQty - 1 }, `Archived 1 ${unitTxt} of ${a.name} in ${locTxt} (${curQty - 1} remaining)`);
+                roomStore().add({
+                    name: a.name,
+                    tag: nextTagIn(roomStore(), "RM"),
+                    category: a.category || "Furniture",
+                    qty: 1,
+                    unit: unitTxt,
+                    building: a.building || buildingOf(a) || "",
+                    room: a.room || a.location || "",
+                    location: a.location || locTxt,
+                    condition: a.condition || "Good",
+                    archived: true,
+                    archivedAt: Date.now()
+                }, `1 ${unitTxt} of ${a.name} from ${locTxt} moved to archive`);
+                toast(`Archived 1 ${unitTxt} of ${a.name}`);
+                renderAll();
+                refreshRoomMonitorIfOpen();
+            } else if (rmact === "del-one") {
+                openDelete(a, "room", false);
+            } else if (rmact === "restore-one") {
+                roomStore().patch(id, { archived: false, archivedAt: null }, "Restored from archive");
+                toast(`${a.name} restored`);
+                renderAll();
+                refreshRoomMonitorIfOpen();
+            } else if (rmact === "purge-one") {
+                openDelete(a, "room", true);
+            }
+        });
+    }
+
+    function renderCleaningSupplies() {
+        const rowsEl = $("assetRows");
+        if (!rowsEl) return;
+
+        const store = invStore();
+        const all = store.all();
+        const q = ($("sSearch") ? $("sSearch").value : "").trim().toLowerCase();
+        const supCat = ($("supplyCatFilter") ? $("supplyCatFilter").value : "").trim().toLowerCase();
+        const arch = assetView === "archived";
+
+        if ($("cntActive")) $("cntActive").textContent = all.filter(a => !a.archived).length;
+        if ($("cntArch")) $("cntArch").textContent = all.filter(a => a.archived).length;
+        if ($("assetHead")) {
+            $("assetHead").innerHTML = arch
+                ? `<tr><th>ID no.</th><th>Supply</th><th>Quantity</th><th>Location</th><th>Archived on</th><th class="text-end">Actions</th></tr>`
+                : `<tr><th>ID no.</th><th>Supply</th><th>Quantity</th><th>Location</th><th>Updated</th><th class="text-end">Actions</th></tr>`;
+        }
+
+        const list = all.filter(a =>
+            !!a.archived === arch &&
+            (!supCat || String(a.category || "").toLowerCase() === supCat) &&
+            (!q || ((a.id || "") + " " + (a.tag || "") + " " + (a.name || "") + " " + (a.location || "FAMO Storage") + " " + (a.category || "")).toLowerCase().includes(q))
+        );
+
+        const btns = a => arch
+            ? `<button class="btn btn-sm btn-success" data-act="restore" data-id="${a.id}">Restore</button> <button class="btn btn-sm btn-outline-danger" data-act="purge" data-id="${a.id}">Delete permanently</button>`
+            : `<button class="btn btn-sm btn-outline-secondary" data-act="edit" data-id="${a.id}">Edit</button> <button class="btn btn-sm btn-outline-danger" data-act="del" data-id="${a.id}">Delete</button>`;
+
+        rowsEl.innerHTML = list.length ? list.map(a => `<tr data-archived="${arch ? "true" : "false"}">
+          <td><span class="tid">${esc(a.tag || a.id)}</span></td>
+          <td><div class="fw-semibold">${esc(a.name)}</div><div class="small text-secondary">${esc(a.category || "")}</div></td>
+          <td class="fw-semibold">${a.qty ?? "-"} <span class="small text-secondary fw-normal">${esc(a.unit || "")}</span></td>
+          <td class="small">${esc(a.location || "FAMO Storage")}</td>
+          <td class="small text-secondary">${fmt(arch ? (a.archivedAt || a.updatedAt) : a.updatedAt)}</td>
+          <td class="text-end text-nowrap">${btns(a)}</td></tr>`).join("")
+            : `<tr><td colspan="6" class="empty">${arch ? "Nothing in the archive." : 'No cleaning supplies yet. Use "+ Add Supply" to record one.'}</td></tr>`;
     }
 
     function renderRoomAssets() {
         const rowsEl = $("assetRows");
         if (!rowsEl) return;
 
-        if (!isAdminOffice()) {
-            rowsEl.innerHTML = `<tr><td colspan="5" class="empty">Room assets are managed by the Admin Office.</td></tr>`;
-            return;
-        }
+        if (!isAdminOffice()) return;
 
         const all = roomStore().all();
         const q = ($("sSearch") ? $("sSearch").value : "").trim().toLowerCase();
@@ -1357,6 +1577,7 @@ function initAdminExtras() {
         const cat = ($(catId) ? $(catId).value : "").trim().toLowerCase();
         const supCat = ($("supplyCatFilter") ? $("supplyCatFilter").value : "").trim().toLowerCase();
         const arch = viewMode === "archived";
+        const defaultLoc = isAdminOffice() ? "Admin Office" : (isSupplyPage() ? "FAMO Storage" : "");
 
         if ($(cntActiveId)) $(cntActiveId).textContent = all.filter(a => !a.archived).length;
         if ($(cntArchId)) $(cntArchId).textContent = all.filter(a => a.archived).length;
@@ -1366,7 +1587,7 @@ function initAdminExtras() {
             !!a.archived === arch &&
             (!cat || String(a.category || "").toLowerCase() === cat) &&
             (!supCat || String(a.category || "").toLowerCase() === supCat) &&
-            (!q || ((a.id || "") + (a.tag || "") + (a.name || "") + (a.location || "") + (a.category || "")).toLowerCase().includes(q))
+            (!q || ((a.id || "") + (a.tag || "") + (a.name || "") + (a.location || defaultLoc) + (a.category || "")).toLowerCase().includes(q))
         );
 
         const btns = a => arch
@@ -1374,17 +1595,21 @@ function initAdminExtras() {
             : `<button class="btn btn-sm btn-outline-secondary" data-act="edit" data-id="${a.id}">Edit</button> <button class="btn btn-sm btn-outline-danger" data-act="del" data-id="${a.id}">Delete</button>`;
 
         rowsEl.innerHTML = list.length ? list.map(a => `<tr data-archived="${arch ? "true" : "false"}">
-          <td><span class="tid">${esc(a.tag || a.id)}</span></td>
-          <td><div class="fw-semibold">${esc(a.name)}</div><div class="small text-secondary">${esc(a.category || "")}</div></td>
-          <td class="fw-semibold">${a.qty ?? "-"} <span class="small text-secondary fw-normal">${esc(a.unit || "")}</span></td>
-          <td class="small">${esc(a.location || "")}</td>
-          <td class="small text-secondary">${fmt(arch ? (a.archivedAt || a.updatedAt) : a.updatedAt)}</td>
-          <td class="text-end text-nowrap">${btns(a)}</td></tr>`).join("")
+      <td><span class="tid">${esc(a.tag || a.id)}</span></td>
+      <td><div class="fw-semibold">${esc(a.name)}</div><div class="small text-secondary">${esc(a.category || "")}</div></td>
+      <td class="fw-semibold">${a.qty ?? "-"} <span class="small text-secondary fw-normal">${esc(a.unit || "")}</span></td>
+      <td class="small">${esc(a.location || defaultLoc)}</td>
+      <td class="small text-secondary">${fmt(arch ? (a.archivedAt || a.updatedAt) : a.updatedAt)}</td>
+      <td class="text-end text-nowrap">${btns(a)}</td></tr>`).join("")
             : `<tr><td colspan="6" class="empty">${arch ? "Nothing in the archive." : `No items yet. Use "${emptyAddText}" to record one.`}</td></tr>`;
     }
 
     function renderAssets() {
-        renderRoomAssets();
+        if (isSupplyPage()) {
+            renderCleaningSupplies();
+        } else if (isAdminOffice()) {
+            renderRoomAssets();
+        }
         renderInventoryTarget({
             rowsId: "invRows",
             headId: "invHead",
@@ -1526,12 +1751,14 @@ function initAdminExtras() {
         const isRoomMode = isAdminOffice();
         f.reset(); f.classList.remove("was-validated");
         if ($("assetId2")) $("assetId2").value = a ? a.id : "";
+        editingRoomInitialIds = [];
 
         if (isRoomMode && $("roomAssetRows")) {
             const roomItems = editingRoomKey
                 ? assetsInRoom(editingRoomKey, false).sort((x, y) => String(x.name || "").localeCompare(String(y.name || "")))
                 : [];
             const isRoomEdit = roomItems.length > 0;
+            editingRoomInitialIds = isRoomEdit ? roomItems.map(item => item.id) : [];
 
             populateRoomPresetSelect();
             if ($("addRoomAssetRowBtn")) $("addRoomAssetRowBtn").classList.remove("d-none");
@@ -1572,12 +1799,13 @@ function initAdminExtras() {
 
     if ($("assetModal")) {
         $("assetModal").addEventListener("show.bs.modal", () => {
-            setAssetForm(pendingEdit);
+            const editTarget = pendingEdit;
             pendingEdit = null;
-            editingRoomKey = null;
+            setAssetForm(editTarget);
         });
         $("assetModal").addEventListener("hidden.bs.modal", () => {
             editingRoomKey = null;
+            editingRoomInitialIds = [];
         });
     }
 
@@ -1601,6 +1829,16 @@ function initAdminExtras() {
                 })).filter(r => r.name);
 
                 if (!rows.length) { f.classList.add("was-validated"); return; }
+
+                const keptIds = new Set(rows.map(r => r.existingId).filter(Boolean));
+                editingRoomInitialIds.forEach(oldId => {
+                    if (!keptIds.has(oldId)) {
+                        const removedItem = roomItemOf(oldId);
+                        if (removedItem) {
+                            roomStore().remove(oldId, `Removed ${removedItem.name} from ${location}`);
+                        }
+                    }
+                });
 
                 rows.forEach(r => {
                     const payload = {
@@ -1627,6 +1865,7 @@ function initAdminExtras() {
                     }
                 });
 
+                editingRoomInitialIds = [];
                 toast(rows.length > 1 ? `Saved ${rows.length} assets for ${location}` : `Saved ${rows[0].name} for ${location}`);
                 modal("#assetModal").hide();
                 renderAll();
@@ -1664,6 +1903,56 @@ function initAdminExtras() {
         });
     }
 
+    if ($("inventoryForm")) {
+        $("inventoryForm").addEventListener("submit", e => {
+            e.preventDefault();
+            const f = e.target;
+            if (!f.checkValidity()) { f.classList.add("was-validated"); return; }
+            const d = Object.fromEntries(new FormData(f));
+            const eid = $("invItemId") ? $("invItemId").value : "";
+            const store = invStore();
+            const existing = eid ? invItemOf(eid) : null;
+            const data = {
+                name: (d.name || "").trim(),
+                tag: (existing && existing.tag) || nextTagIn(store, "AST"),
+                category: d.category || "Other",
+                qty: Number(d.qty ?? 0),
+                unit: (d.unit || "").trim() || "pcs",
+                location: "Admin Office"
+            };
+            if (eid) {
+                store.patch(eid, data, "Details updated" + (existing && existing.qty !== data.qty ? ` (quantity ${existing.qty ?? 0} to ${data.qty})` : ""));
+                toast(`${data.name} updated`);
+            } else {
+                store.add({ ...data, condition: "Good" }, `Added to Admin Office inventory (${data.qty} ${data.unit})`);
+                toast(`${data.name} added to Admin Office inventory`);
+            }
+            modal("#inventoryModal").hide();
+            renderAll();
+        });
+    }
+
+    const setInventoryForm = a => {
+        const f = $("inventoryForm"); if (!f) return;
+        f.reset(); f.classList.remove("was-validated");
+        if ($("invItemId")) $("invItemId").value = a ? a.id : "";
+        if ($("invModalT")) $("invModalT").textContent = a ? "Edit item" : "Add item";
+        if ($("invSave")) $("invSave").textContent = a ? "Save changes" : "Save item";
+        if (a) {
+            if ($("nName")) $("nName").value = a.name || "";
+            if ($("nCat")) $("nCat").value = a.category || "Furniture";
+            if ($("nQty")) $("nQty").value = a.qty ?? 0;
+            if ($("nUnit")) $("nUnit").value = a.unit || "pcs";
+        }
+    };
+
+    if ($("inventoryModal")) {
+        $("inventoryModal").addEventListener("show.bs.modal", () => {
+            setInventoryForm(pendingInvEdit);
+            pendingInvEdit = null;
+        });
+    }
+
     const showStep = confirmStep => {
         if ($("delChoices")) $("delChoices").classList.toggle("d-none", confirmStep);
         if ($("delConfirm")) $("delConfirm").classList.toggle("d-none", !confirmStep);
@@ -1682,7 +1971,17 @@ function initAdminExtras() {
     if ($("assetRows")) {
         $("assetRows").addEventListener("click", e => {
             const b = e.target.closest("[data-act]"); if (!b) return;
-            const { act, rkey } = b.dataset;
+            const { act, rkey, id } = b.dataset;
+
+            if (isSupplyPage()) {
+                const store = invStore();
+                const a = invItemOf(id); if (!a) return;
+                if (act === "edit") { pendingEdit = a; modal("#assetModal").show(); }
+                else if (act === "restore") { store.patch(id, { archived: false, archivedAt: null }, "Restored from archive"); toast(`${a.name} restored`); renderAll(); }
+                else openDelete(a, "inv", act === "purge");
+                return;
+            }
+
             if (!rkey) return;
             const arch = assetView === "archived";
             const items = assetsInRoom(rkey, arch);
@@ -1726,7 +2025,7 @@ function initAdminExtras() {
             const b = e.target.closest("button[data-act]"); if (!b) return;
             const store = invStore();
             const { act, id } = b.dataset, a = invItemOf(id); if (!a) return;
-            if (act === "edit") { pendingEdit = a; modal("#assetModal").show(); }
+            if (act === "edit") { pendingInvEdit = a; modal("#inventoryModal").show(); }
             else if (act === "restore") { store.patch(id, { archived: false, archivedAt: null }, "Restored from archive"); toast(`${a.name} restored`); renderAll(); }
             else openDelete(a, "inv", act === "purge");
         });
@@ -1843,7 +2142,13 @@ function initAdminExtras() {
         if (!$("archRows")) return;
         const arch = [
             ...Tickets.all().filter(t => t.archived).map(t => ({ k: "ticket", label: "Report", o: t, name: t.title })),
-            ...store.all().filter(a => a.archived).map(a => ({ k: invKind, label: invLabel, o: a, name: `${a.name} (${a.tag || a.id})` }))
+            ...store.all().filter(a => a.archived).map(a => ({ k: invKind, label: invLabel, o: a, name: `${a.name} (${a.tag || a.id})` })),
+            ...(isAdminOffice() ? roomStore().all().filter(a => a.archived).map(a => ({
+                k: "room",
+                label: "Room Asset",
+                o: a,
+                name: `${a.name} (${a.qty ?? 0} ${a.unit || "pcs"}) · ${roomLabelOf(a)}`
+            })) : [])
         ].sort((x, y) => (Number(y.o?.archivedAt) || 0) - (Number(x.o?.archivedAt) || 0));
         $("archRows").innerHTML = arch.length ? arch.map(x => `<tr><td><span class="badge text-bg-light border">${x.label}</span></td>
           <td><span class="tid">${x.o.id}</span><div class="fw-semibold">${esc(x.name)}</div></td><td class="small">${fmtT(x.o.archivedAt)}</td>
@@ -1851,15 +2156,18 @@ function initAdminExtras() {
           <button class="btn btn-sm btn-outline-danger" data-act="purge" data-k="${x.k}" data-id="${x.o.id}">Delete forever</button></td></tr>`).join("")
             : `<tr><td colspan="4" class="empty">Nothing archived.</td></tr>`;
     }
+
     if ($("archRows")) {
         $("archRows").addEventListener("click", e => {
             const b = e.target.closest("button[data-act]"); if (!b) return;
-            const { act, k, id } = b.dataset, c = k === "ticket" ? Tickets : invStore();
+            const { act, k, id } = b.dataset;
+            const c = k === "ticket" ? Tickets : (k === "room" ? roomStore() : invStore());
             if (act === "restore") {
                 c.patch(id, { archived: false, archivedAt: null }, "Restored from archive");
                 toast(`${id} restored`);
                 renderAll();
                 refreshTickets();
+                refreshRoomMonitorIfOpen();
             } else {
                 openConfirmDelete({
                     title: `Delete ${id} forever?`,
@@ -1875,6 +2183,7 @@ function initAdminExtras() {
                         toast(`${id} deleted forever`);
                         renderAll();
                         refreshTickets();
+                        refreshRoomMonitorIfOpen();
                     }
                 });
             }
@@ -2309,6 +2618,305 @@ function initHero() {
     render();
 }
 
+function initQRIntegration() {
+    const scanModalEl = $("qrScanModal");
+    const itemModalEl = $("qrItemModal");
+    if (!scanModalEl || !itemModalEl) return;
+
+    let activeQrCtx = null;
+    let html5Qr = null;
+
+    const resolveRecord = (kind, idOrTag) => {
+        const needle = String(idOrTag || "").trim().toLowerCase();
+        if (!needle) return null;
+        if (kind === "room_asset") {
+            return RoomAssets.all().find(x =>
+                String(x.id || "").toLowerCase() === needle ||
+                String(x.tag || "").toLowerCase() === needle
+            ) || null;
+        }
+        const store = kind === "supply" ? Supplies : Assets;
+        return store.all().find(x =>
+            String(x.id || "").toLowerCase() === needle ||
+            String(x.tag || "").toLowerCase() === needle
+        ) || null;
+    };
+
+    const openItemQrModal = (kind, id) => {
+        const rec = resolveRecord(kind, id);
+        if (!rec) { toast("Item not found."); return; }
+        activeQrCtx = { kind, id: rec.id };
+
+        const wrap = $("qrCanvasWrap");
+        wrap.innerHTML = "";
+        if (typeof QRCode !== "undefined") {
+            const payload = JSON.stringify({
+                app: "campuscare",
+                kind,
+                id: rec.id,
+                tag: rec.tag || rec.id
+            });
+            new QRCode(wrap, {
+                text: payload,
+                width: 176,
+                height: 176,
+                correctLevel: QRCode.CorrectLevel.M
+            });
+        }
+
+        $("qrItemTitle").textContent = `${rec.tag || rec.id} — QR`;
+        $("qrItemName").textContent = rec.name || "Unnamed Item";
+        $("qrItemMeta").textContent = kind === "room_asset"
+            ? `${roomLabelOf(rec)} • ${rec.category || "Asset"}`
+            : `${rec.location || (kind === "supply" ? "FAMO Storage" : "Admin Office")} • ${rec.category || "Item"}`;
+        $("qrItemStock").textContent = `Quantity: ${Number(rec.qty) || 0} ${rec.unit || "pcs"}`;
+
+        const canAdjustStock = kind === "office_inv" || kind === "supply";
+        $("qrQuickStockBar").classList.toggle("d-none", !canAdjustStock);
+        $("qrReportDmgBtn").classList.toggle("d-none", kind !== "room_asset");
+
+        bootstrap.Modal.getOrCreateInstance(itemModalEl).show();
+    };
+
+    const adjustStockBy = delta => {
+        if (!activeQrCtx) return;
+        const { kind, id } = activeQrCtx;
+        const store = kind === "supply" ? Supplies : Assets;
+        const rec = store.all().find(x => x.id === id);
+        if (!rec) return;
+        const nextQty = Math.max(0, (Number(rec.qty) || 0) + delta);
+        store.patch(id, { qty: nextQty }, `QR stock adjusted by ${delta > 0 ? "+" + delta : delta} (now ${nextQty} ${rec.unit || "pcs"})`);
+        $("qrItemStock").textContent = `Quantity: ${nextQty} ${rec.unit || "pcs"}`;
+        toast(`${rec.name}: ${nextQty} ${rec.unit || "pcs"}`);
+        window.dispatchEvent(new Event("storage"));
+    };
+
+    if ($("qrDecBtn")) $("qrDecBtn").addEventListener("click", () => adjustStockBy(-1));
+    if ($("qrIncBtn")) $("qrIncBtn").addEventListener("click", () => adjustStockBy(1));
+
+    if ($("qrEditItemBtn")) {
+        $("qrEditItemBtn").addEventListener("click", () => {
+            if (!activeQrCtx) return;
+            const { kind, id } = activeQrCtx;
+            const rec = resolveRecord(kind, id);
+            if (!rec) return;
+            bootstrap.Modal.getOrCreateInstance(itemModalEl).hide();
+
+            if (kind === "room_asset") {
+                if (typeof window.openRoomAssetEditor === "function") {
+                    window.openRoomAssetEditor(roomLabelOf(rec).toLowerCase());
+                } else {
+                    bootstrap.Modal.getOrCreateInstance("#assetModal").show();
+                }
+            } else if (kind === "office_inv") {
+                if ($("invItemId")) $("invItemId").value = rec.id;
+                if ($("nName")) $("nName").value = rec.name || "";
+                if ($("nCat")) $("nCat").value = rec.category || "Other";
+                if ($("nQty")) $("nQty").value = rec.qty ?? 0;
+                if ($("nUnit")) $("nUnit").value = rec.unit || "pcs";
+                if ($("invModalT")) $("invModalT").textContent = "Edit item";
+                if ($("invSave")) $("invSave").textContent = "Save changes";
+                bootstrap.Modal.getOrCreateInstance("#inventoryModal").show();
+            } else if (kind === "supply") {
+                if ($("assetId2")) $("assetId2").value = rec.id;
+                if ($("nName")) $("nName").value = rec.name || "";
+                if ($("nCat")) $("nCat").value = rec.category || "Cleaning supplies";
+                if ($("nQty")) $("nQty").value = rec.qty ?? 0;
+                if ($("nUnit")) $("nUnit").value = rec.unit || "pcs";
+                if ($("nLoc")) $("nLoc").value = rec.location || "FAMO Storage";
+                if ($("assetModalT")) $("assetModalT").textContent = "Edit supply";
+                if ($("assetSave")) $("assetSave").textContent = "Save changes";
+                bootstrap.Modal.getOrCreateInstance("#assetModal").show();
+            }
+        });
+    }
+
+    if ($("qrReportDmgBtn")) {
+        $("qrReportDmgBtn").addEventListener("click", () => {
+            if (!activeQrCtx || activeQrCtx.kind !== "room_asset") return;
+            const rec = resolveRecord("room_asset", activeQrCtx.id);
+            if (!rec) return;
+            bootstrap.Modal.getOrCreateInstance(itemModalEl).hide();
+            const rmModal = $("reportModal");
+            if (!rmModal) return;
+            rmModal.addEventListener("shown.bs.modal", () => {
+                if ($("title")) $("title").value = `${rec.name} (${rec.tag || rec.id}) damaged`;
+                if ($("building")) $("building").value = rec.building || "";
+                if ($("location")) $("location").value = rec.room || rec.location || "";
+            }, { once: true });
+            bootstrap.Modal.getOrCreateInstance(rmModal).show();
+        });
+    }
+
+    if ($("qrPrintBtn")) {
+        $("qrPrintBtn").addEventListener("click", () => {
+            const img = $("qrCanvasWrap").querySelector("img") || $("qrCanvasWrap").querySelector("canvas");
+            const src = img ? (img.tagName === "IMG" ? img.src : img.toDataURL("image/png")) : "";
+            const win = window.open("", "_blank", "width=340,height=420");
+            if (!win) { window.print(); return; }
+            win.document.write(`
+                <html><body style="font-family:sans-serif;text-align:center;padding:20px;">
+                <h3 style="margin:0 0 6px;">${esc($("qrItemName").textContent)}</h3>
+                <div style="font-size:13px;color:#555;margin-bottom:12px;">${esc($("qrItemMeta").textContent)}</div>
+                ${src ? `<img src="${src}" width="180" height="180" alt="QR Code">` : ""}
+                <div style="margin-top:10px;font-family:monospace;font-weight:bold;">${esc($("qrItemTitle").textContent)}</div>
+                <script>window.onload=()=>{window.print();window.close();};<\/script>
+                </body></html>
+            `);
+            win.document.close();
+        });
+    }
+
+    document.addEventListener("click", e => {
+        const qrViewBtn = e.target.closest("[data-qr-view]");
+        if (qrViewBtn) {
+            openItemQrModal(qrViewBtn.dataset.qrKind, qrViewBtn.dataset.qrId);
+            return;
+        }
+
+        const scanTrigger = e.target.closest("[data-qr-scan]");
+        if (scanTrigger) {
+            const expectedKind = scanTrigger.dataset.qrScan || null;
+            scanModalEl.dataset.expectedKind = expectedKind || "";
+            if ($("qrScanErr")) $("qrScanErr").classList.add("d-none");
+            bootstrap.Modal.getOrCreateInstance(scanModalEl).show();
+        }
+    });
+
+    const enhanceRowsWithQr = () => {
+        document.querySelectorAll("#roomMonitorRows tr").forEach(tr => {
+            const delBtn = tr.querySelector("[data-rmact='del-one'], [data-rmact='restore-one']");
+            const actionTd = tr.querySelector("td.text-end");
+            if (delBtn && actionTd && !actionTd.querySelector("[data-qr-view]")) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-sm btn-outline-dark me-1";
+                btn.textContent = "QR";
+                btn.dataset.qrView = "1";
+                btn.dataset.qrKind = "room_asset";
+                btn.dataset.qrId = delBtn.dataset.id;
+                actionTd.prepend(btn);
+            }
+        });
+
+        document.querySelectorAll("#invRows tr").forEach(tr => {
+            const editBtn = tr.querySelector("button[data-id]");
+            const actionTd = tr.querySelector("td.text-end");
+            if (editBtn && actionTd && !actionTd.querySelector("[data-qr-view]")) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-sm btn-outline-dark";
+                btn.textContent = "QR";
+                btn.dataset.qrView = "1";
+                btn.dataset.qrKind = "office_inv";
+                btn.dataset.qrId = editBtn.dataset.id;
+                actionTd.prepend(btn);
+            }
+        });
+
+        if (isSupplyPage()) {
+            document.querySelectorAll("#assetRows tr").forEach(tr => {
+                const actBtn = tr.querySelector("button[data-id]");
+                const actionTd = tr.querySelector("td.text-end");
+                if (actBtn && actionTd && !actionTd.querySelector("[data-qr-view]")) {
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.className = "btn btn-sm btn-outline-dark";
+                    btn.textContent = "QR";
+                    btn.dataset.qrView = "1";
+                    btn.dataset.qrKind = "supply";
+                    btn.dataset.qrId = actBtn.dataset.id;
+                    actionTd.prepend(btn);
+                }
+            });
+        }
+    };
+
+    new MutationObserver(enhanceRowsWithQr).observe(document.body, { childList: true, subtree: true });
+    enhanceRowsWithQr();
+
+    const handleDecodedText = decodedText => {
+        let kind = scanModalEl.dataset.expectedKind || (isSupplyPage() ? "supply" : "office_inv");
+        let code = decodedText.trim();
+        try {
+            const parsed = JSON.parse(decodedText);
+            if (parsed && parsed.app === "campuscare") {
+                if (parsed.kind) kind = parsed.kind;
+                code = parsed.id || parsed.tag || code;
+            }
+        } catch { /* plain text tag/ID fallback */ }
+
+        const rec = resolveRecord(kind, code)
+            || resolveRecord("room_asset", code)
+            || resolveRecord("office_inv", code)
+            || resolveRecord("supply", code);
+
+        if (!rec) {
+            if ($("qrScanErr")) {
+                $("qrScanErr").textContent = `No item found for code "${code}".`;
+                $("qrScanErr").classList.remove("d-none");
+            }
+            return;
+        }
+
+        const recId = String(rec.id || "");
+        const matchedKind = recId.startsWith("RM-") ? "room_asset" : (recId.startsWith("SP-") ? "supply" : "office_inv");
+        bootstrap.Modal.getOrCreateInstance(scanModalEl).hide();
+        openItemQrModal(matchedKind, rec.id);
+    };
+
+    const stopScanner = async () => {
+        if (html5Qr) {
+            try {
+                if (html5Qr.isScanning) await html5Qr.stop();
+                await html5Qr.clear();
+            } catch { /* ignore stop errors */ }
+            html5Qr = null;
+        }
+    };
+
+    scanModalEl.addEventListener("shown.bs.modal", async () => {
+        if (typeof Html5Qrcode === "undefined" || !$("qrReaderBox")) return;
+        await stopScanner();
+        html5Qr = new Html5Qrcode("qrReaderBox");
+        try {
+            await html5Qr.start(
+                { facingMode: "environment" },
+                { fps: 10, qrbox: { width: 200, height: 200 } },
+                handleDecodedText,
+                () => { }
+            );
+        } catch {
+            if ($("qrScanErr")) {
+                $("qrScanErr").textContent = "Camera unavailable on this device/connection. Use the image upload below.";
+                $("qrScanErr").classList.remove("d-none");
+            }
+        }
+    });
+
+    scanModalEl.addEventListener("hidden.bs.modal", () => {
+        stopScanner();
+    });
+
+    if ($("qrFileInput")) {
+        $("qrFileInput").addEventListener("change", async e => {
+            const file = e.target.files && e.target.files[0];
+            e.target.value = "";
+            if (!file || typeof Html5Qrcode === "undefined") return;
+            const tempScanner = html5Qr || new Html5Qrcode("qrReaderBox");
+            try {
+                const text = await tempScanner.scanFile(file, true);
+                handleDecodedText(text);
+            } catch {
+                if ($("qrScanErr")) {
+                    $("qrScanErr").textContent = "Could not read a QR code from that image.";
+                    $("qrScanErr").classList.remove("d-none");
+                }
+            }
+        });
+    }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     document.addEventListener("click", e => {
         const b = e.target.closest("[data-tl]");
@@ -2334,7 +2942,19 @@ document.addEventListener("DOMContentLoaded", () => {
         initAdminAuth();
         initAdmin();
         initAdminExtras();
+        initQRIntegration();
         applyAdminTabVisibility();
         initAdminSidebarAndAvatars();
+
+        const currentActiveTab =
+            document.querySelector("#adminTabs .nav-link.active")?.getAttribute("data-bs-target") || defaultTab;
+        document.dispatchEvent(new CustomEvent("shown.bs.tab", {
+            bubbles: true,
+            detail: { target: currentActiveTab }
+        }));
+        const activeTabEl = document.querySelector(`#adminTabs [data-bs-target="${currentActiveTab}"]`);
+        if (activeTabEl) {
+            activeTabEl.dispatchEvent(new Event("shown.bs.tab", { bubbles: true }));
+        }
     }
 });
